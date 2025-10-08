@@ -55,10 +55,16 @@ class ProcessConfig:
     并发处理：系统会同时处理5个批次，每个批次包含10条句子
     API调用：同时发送5个API请求，每个请求分析10条句子
     '''
-    # 每批次处理的句子数量，系统会从数据库中一次性获取10条待处理的句子，打包成一个批次发送给AI API进行分析
+    # # 每批次处理的句子数量，系统会从数据库中一次性获取10条待处理的句子，打包成一个批次发送给AI API进行分析
+    # batch_size: int = 10
+    # # 并发处理的批次数量（控制同时发送的API请求数），系统最多可以同时处理5个批次，也就是最多同时发送5个API请求
+    # max_concurrent_batches: int = 5
     batch_size: int = 10
-    # 并发处理的批次数量（控制同时发送的API请求数），系统最多可以同时处理5个批次，也就是最多同时发送5个API请求
-    max_concurrent_batches: int = 5
+    max_concurrent_batches: int = 100
+    # 设置最大等待处理的任务数量
+    max_pending_tasks: int = 200
+
+
     # 输入CSV文件的编码格式
     input_encoding: str = 'utf-8'
     # 输出Excel文件的编码格式
@@ -87,10 +93,10 @@ class SystemPrompt:
 3. 输出格式为JSON列表，每个元素包含：
    - id: 原句子的ID
    - score: 相关度分数（0-1之间，精确到0.1）
-   - type: 类型（"药名" 或 "症状/病名" 或 "其他"）
+   - type: 类型（"药名"或"症状"或"病名"或"无关"）
    - keywords: 关键词
    - sentence: 原句子内容
-   - description: 判断依据
+   - description: 判断依据（10字以内）
 
 工作流程：
 - 第一步：判断关键词是症状、药品名，还是和疾病相关的提问

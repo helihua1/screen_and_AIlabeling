@@ -131,70 +131,70 @@ class DataProcessor:
         Returns:
             是否处理成功
         """
-        # 使用信号量控制并发
-        async with self.semaphore:
-            try:
-                # 提取句子ID列表
-                sentence_ids = [s['id'] for s in sentences]
+        # # 使用信号量控制并发
+        # async with self.semaphore:#冗余
+        try:
+            # 提取句子ID列表
+            sentence_ids = [s['id'] for s in sentences]
+            
+            # 更新状态为处理中
+            self.db.update_sentence_status(sentence_ids, 'processing')
+            
+            logger.info(
+                f"批次 {batch_id} 开始处理，句子数量: {len(sentences)}"
+            )
+            
+            # 调用API分析
+            results = await self.api_client.analyze_sentences(sentences)
+            
+            if results:
+                # 保存分析结果
+                self.db.insert_analysis_results(results)
                 
-                # 更新状态为处理中
-                self.db.update_sentence_status(sentence_ids, 'processing')
+                # 更新状态为完成
+                self.db.update_sentence_status(sentence_ids, 'completed')
                 
-                logger.info(
-                    f"批次 {batch_id} 开始处理，句子数量: {len(sentences)}"
+                # 记录成功日志
+                self.db.log_batch_process(
+                    batch_id=batch_id,
+                    sentence_ids=sentence_ids,
+                    status='success',
+                    api_response=str(results)
                 )
                 
-                # 调用API分析
-                results = await self.api_client.analyze_sentences(sentences)
-                
-                if results:
-                    # 保存分析结果
-                    self.db.insert_analysis_results(results)
-                    
-                    # 更新状态为完成
-                    self.db.update_sentence_status(sentence_ids, 'completed')
-                    
-                    # 记录成功日志
-                    self.db.log_batch_process(
-                        batch_id=batch_id,
-                        sentence_ids=sentence_ids,
-                        status='success',
-                        api_response=str(results)
-                    )
-                    
-                    logger.info(f"批次 {batch_id} 处理成功")
-                    return True
-                else:
-                    # 更新状态为失败
-                    self.db.update_sentence_status(sentence_ids, 'failed')
-                    
-                    # 记录失败日志
-                    self.db.log_batch_process(
-                        batch_id=batch_id,
-                        sentence_ids=sentence_ids,
-                        status='failed',
-                        error_message='API返回结果为空或解析失败'
-                    )
-                    
-                    logger.error(f"批次 {batch_id} 处理失败")
-                    return False
-                    
-            except Exception as e:
-                logger.error(f"批次 {batch_id} 处理异常: {e}")
-                
+                logger.info(f"批次 {batch_id} 处理成功")
+                return True
+            else:
                 # 更新状态为失败
-                sentence_ids = [s['id'] for s in sentences]
                 self.db.update_sentence_status(sentence_ids, 'failed')
                 
-                # 记录异常日志
+                # 记录失败日志
                 self.db.log_batch_process(
                     batch_id=batch_id,
                     sentence_ids=sentence_ids,
                     status='failed',
-                    error_message=str(e)
+                    error_message='API返回结果为空或解析失败'
                 )
                 
+                logger.error(f"批次 {batch_id} 处理失败")
                 return False
+                
+        except Exception as e:
+            logger.error(f"批次 {batch_id} 处理异常: {e}")
+            
+            # 更新状态为失败
+            sentence_ids = [s['id'] for s in sentences]
+            self.db.update_sentence_status(sentence_ids, 'failed')
+            
+            # 记录异常日志
+            self.db.log_batch_process(
+                batch_id=batch_id,
+                sentence_ids=sentence_ids,
+                status='failed',
+                error_message=str(e)
+            )
+            
+            return False
     
     async def process_all_pending(self) -> Dict[str, int]:
         """
@@ -211,7 +211,7 @@ class DataProcessor:
         total_failed = 0
         
         while True:
-            # 获取待处理的句子
+            # 获取待处理的句子，每次获取self.config.batch_size条
             pending_sentences = self.db.get_pending_sentences(
                 limit=self.config.batch_size
             )
@@ -264,59 +264,82 @@ class DataProcessor:
         """
         logger.info("开始并发处理所有待处理的句子")
         
-        tasks = []
-        batch_count = 0
+        # 使用信号量控制并发数量
+        semaphore = asyncio.Semaphore(self.config.max_concurrent_batches)
+        tasks = set()
         
-        # 创建所有批次的任务
+        # 设置最大等待处理的任务数量
+        max_pending_tasks = self.config.max_pending_tasks
+        
+        async def process_with_semaphore(batch_id: str, sentences: List[Dict[str, str]]):
+            """带信号量控制的处理函数"""
+            async with semaphore:
+                return await self.process_single_batch(batch_id, sentences)
+        
+        # 持续创建和处理任务
         while True:
-            # 获取待处理的句子并立即更新状态为processing
-            pending_sentences = self.db.get_and_update_pending_sentences(
-                limit=self.config.batch_size
-            )
-            
-            if not pending_sentences:
-                break
-            
-            # 生成批次ID
-            batch_id = f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
-            
-            # 创建任务
-            task = self.process_single_batch(batch_id, pending_sentences)
-            tasks.append(task)
-            batch_count += 1
-            
-            # 如果累积的任务数达到一定数量，先处理一批
-            if len(tasks) >= self.config.max_concurrent_batches * 2:
-                logger.info(f"处理 {len(tasks)} 个批次...")
-                results = await asyncio.gather(*tasks, return_exceptions=True)
+            # 只有当当前任务数量小于最大限制时才创建新任务
+            if len(tasks) < max_pending_tasks:
+                # 获取待处理的句子并立即更新状态为processing，每次取待处理数量self.config.batch_size条
+                pending_sentences = self.db.get_and_update_pending_sentences(
+                    limit=self.config.batch_size
+                )
                 
-                # 统计结果
-                success_count = sum(1 for r in results if r is True)
-                logger.info(f"批次完成: {success_count}/{len(tasks)} 成功")
+                if not pending_sentences:
+                    # 没有更多待处理的句子，等待当前任务完成
+                    if tasks:
+                        logger.info(f"等待 {len(tasks)} 个正在进行的批次完成...")
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        tasks.clear()
+                    break
                 
-                # 清空任务列表
-                tasks = []
+                # 生成批次ID
+                batch_id = f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+                
+                # 创建任务并添加到集合中
+                task = asyncio.create_task(
+                    process_with_semaphore(batch_id, pending_sentences)
+                )
+                tasks.add(task)
+                
+                # 当任务完成时，从集合中移除
+                def remove_task(finished_task):
+                    tasks.discard(finished_task)
+
+                # 当这个任务执行结束时（无论成功还是抛出异常），自动调用 callback(task) 函数。
+                task.add_done_callback(remove_task)
                 
                 # 打印进度
                 stats = self.db.get_processing_statistics()
                 logger.info(
                     f"整体进度: 已完成 {stats.get('completed', 0)}/{stats['total']}, "
                     f"失败 {stats.get('failed', 0)}, "
-                    f"待处理 {stats.get('pending', 0)}"
+                    f"待处理 {stats.get('pending', 0)}, "
+                    f"正在处理 {len(tasks)}"
                 )
+            else:
+                # 当前任务数量已达到最大限制，等待一些任务完成
+                logger.info(f"已达到最大任务限制 {max_pending_tasks}，等待任务完成...")
+                # 等待至少一个任务完成
+                if tasks:
+                    await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+     
         
-        # 处理剩余的任务
+            # 稍微延迟，避免过于频繁的数据库查询
+            await asyncio.sleep(0.1)
+        
+        # 等待所有剩余任务完成
         if tasks:
-            logger.info(f"处理剩余的 {len(tasks)} 个批次...")
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            success_count = sum(1 for r in results if r is True)
-            logger.info(f"批次完成: {success_count}/{len(tasks)} 成功")
+            logger.info(f"等待剩余的 {len(tasks)} 个批次完成...")
+            await asyncio.gather(*tasks, return_exceptions=True)
         
         # 获取最终统计
         stats = self.db.get_processing_statistics()
         logger.info(f"所有批次处理完成，最终统计: {stats}")
         
         return stats
+    
+ 
     
     def export_to_excel(self, output_path: Optional[str] = None) -> str:
         """
