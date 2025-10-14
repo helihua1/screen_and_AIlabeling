@@ -73,7 +73,15 @@ class DataProcessor:
         # 重命名列以标准化
         df_processed = df[['id', sentence_column]].copy()
         df_processed.columns = ['id', 'sentence']
-        
+
+        # 清理空值和NaN值
+        original_count = len(df_processed)
+        df_processed = df_processed.dropna(subset=['sentence'])  # 删除sentence列为空的行
+        df_processed = df_processed[df_processed['sentence'].str.strip() != '']  # 删除空字符串
+        cleaned_count = len(df_processed)
+
+        if original_count != cleaned_count:
+            logger.warning(f"清理了 {original_count - cleaned_count} 条空值记录")
         # 转换为字典列表
         sentences = df_processed.to_dict('records')
         
